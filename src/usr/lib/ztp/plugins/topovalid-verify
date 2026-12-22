@@ -1,0 +1,155 @@
+#!/usr/bin/python3
+"""
+SPDX-License-Identifier: Apache-2.0
+
+topovalid-verify: read-only ZTP gate.
+
+Waits (bounded) until the topovalid container has published a node verdict in
+STATE_DB (TOPOVALID_NODE|summary) and turns it into the plugin exit status:
+
+    admission == pass                       -> exit 0 (SUCCESS)
+    admission == fail, or intent_suspect    -> exit 1 (FAILED)
+    admission == quarantine                 -> keep waiting; at timeout exit 1,
+                                               or exit 0 if accept-quarantine
+    no summary / no ports in intent         -> keep waiting; at timeout exit 1,
+                                               or exit 0 if allow-no-data
+
+The plugin only READS STATE_DB.  It changes no configuration and starts or stops
+nothing.  Whether a failed verification halts ZTP is decided by the standard
+per-section ZTP keys ("halt-on-failure", "ignore-result", "reboot-on-failure"),
+not by this plugin.
+
+Section data (all optional):
+    timeout            seconds to wait for a verdict            (default 120)
+    poll-interval      seconds between STATE_DB reads           (default 5)
+    accept-quarantine  treat 'quarantine' as success            (default false)
+    allow-no-data      treat 'no verdict at timeout' as success (default false)
+    max-age            reject summaries older than N seconds     (default 0 = off)
+
+Example ZTP JSON (sections run in sorted-name order, so verify before routing):
+    "02-topovalid-verify": {"timeout": 180, "halt-on-failure": true}
+"""
+
+import sys
+import time
+
+from ztp.ZTPLib import getField, updateActivity
+from ztp.ZTPSections import ConfigSection
+from ztp.Logger import logger
+
+STATE_TABLE = "TOPOVALID_NODE"
+STATE_KEY = "summary"
+
+PASS = "pass"
+FAIL = "fail"
+WAIT = "wait"
+
+
+def read_state_db_summary():
+    """Return the TOPOVALID_NODE|summary hash as a dict, or None if absent."""
+    from swsscommon import swsscommon
+    db = swsscommon.DBConnector("STATE_DB", 0)
+    found, fvs = swsscommon.Table(db, STATE_TABLE).get(STATE_KEY)
+    return dict(fvs) if found else None
+
+
+def _to_int(value, default=None):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def judge(summary, accept_quarantine=False, max_age=0, now=None):
+    """Map a node summary to (PASS|FAIL|WAIT, reason).  Pure function."""
+    if not summary:
+        return WAIT, "no TOPOVALID_NODE|summary published yet"
+    if _to_int(summary.get("ports"), 0) == 0:
+        return WAIT, "summary has no ports (intent not loaded yet)"
+    if max_age and now is not None:
+        last = _to_int(summary.get("last_update"))
+        if last is None or now - last > max_age:
+            return WAIT, "summary is older than %d s" % max_age
+    if str(summary.get("intent_suspect", "false")).lower() == "true":
+        return FAIL, "intent_suspect: many ports mismatch together; check the intent source"
+    admission = summary.get("admission")
+    if admission == "pass":
+        return PASS, "admission pass"
+    if admission == "fail":
+        return FAIL, "admission fail (score %s)" % summary.get("topology_score", "?")
+    if admission == "quarantine":
+        if accept_quarantine:
+            return PASS, "admission quarantine accepted by section data"
+        return WAIT, "admission quarantine (score %s)" % summary.get("topology_score", "?")
+    return WAIT, "unknown admission %r" % admission
+
+
+class TopovalidVerify:
+    """Implements the 'topovalid-verify' ZTP plugin."""
+
+    def __init__(self, input_file, reader=None, sleep=time.sleep,
+                 monotonic=time.monotonic, wall=time.time):
+        self.__input_file = input_file
+        self.__reader = reader or read_state_db_summary
+        self.__sleep = sleep
+        self.__monotonic = monotonic
+        self.__wall = wall
+
+    def __read(self):
+        try:
+            return self.__reader()
+        except Exception as e:
+            logger.error("topovalid-verify: cannot read STATE_DB: %s" % e)
+            return None
+
+    def main(self):
+        try:
+            section = ConfigSection(self.__input_file)
+            keys = section.jsonDict.keys()
+            if len(keys) == 0:
+                sys.exit(1)
+            section_name = next(iter(keys))
+            data = section.jsonDict.get(section_name)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception as e:
+            logger.error("topovalid-verify: bad input: %s" % e)
+            sys.exit(1)
+
+        timeout = getField(data, "timeout", int, 120)
+        poll = getField(data, "poll-interval", int, 5)
+        if poll <= 0:
+            poll = 5
+        accept_quarantine = getField(data, "accept-quarantine", bool, False)
+        allow_no_data = getField(data, "allow-no-data", bool, False)
+        max_age = getField(data, "max-age", int, 0)
+
+        deadline = self.__monotonic() + timeout
+        last_reason = None
+        while True:
+            summary = self.__read()
+            verdict, reason = judge(summary, accept_quarantine, max_age, self.__wall())
+            if reason != last_reason:
+                logger.info("topovalid-verify: %s" % reason)
+                updateActivity("topovalid-verify: %s" % reason)
+                last_reason = reason
+            if verdict == PASS:
+                sys.exit(0)
+            if verdict == FAIL:
+                logger.error("topovalid-verify: FAILED: %s" % reason)
+                sys.exit(1)
+            if self.__monotonic() >= deadline:
+                no_data = not summary or _to_int(summary.get("ports"), 0) == 0
+                if no_data and allow_no_data:
+                    logger.warning("topovalid-verify: no verdict at timeout; allow-no-data set")
+                    sys.exit(0)
+                logger.error("topovalid-verify: FAILED: timeout waiting for a pass verdict (%s)" % reason)
+                sys.exit(1)
+            self.__sleep(poll)
+
+
+if __name__ == "__main__":      # pragma: no cover
+    if len(sys.argv) != 2:
+        print("topovalid-verify: Error %s missing input.json data." % (sys.argv[0]))
+        sys.exit(1)
+    TopovalidVerify(sys.argv[1]).main()
